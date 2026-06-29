@@ -35,6 +35,15 @@
   .device .dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--muted);margin-right:7px;vertical-align:middle}
   .device.on .dot{background:var(--mint);box-shadow:0 0 8px var(--mint)}
 
+  .restore{display:none;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px;border:1px solid var(--amber);background:var(--amber-dim);border-radius:12px;padding:11px 14px}
+  .restore.show{display:flex}
+  .restore span{font-family:var(--mono);font-size:12.5px;color:var(--ink)}
+  .restore .rbtns{display:flex;gap:8px}
+  .restore button{font-family:var(--mono);font-size:12px;border-radius:8px;padding:7px 14px;cursor:pointer;border:1px solid var(--border);background:transparent;color:var(--muted)}
+  .restore button#restoreYes{background:var(--amber);color:#08201A;border:0;font-weight:600;font-family:var(--disp)}
+  .restore button:hover{color:var(--ink)}
+  .restore button#restoreYes:hover{color:#08201A}
+
   .scope{position:relative;border:1px solid var(--border);border-radius:14px;overflow:hidden;background:linear-gradient(180deg,var(--panel),var(--panel-2));box-shadow:inset 0 0 60px rgba(0,0,0,.35)}
   .scope canvas{display:block;width:100%;height:230px}
   .scope .corners span{position:absolute;width:10px;height:10px;border:1px solid var(--line)}
@@ -66,6 +75,9 @@
   .go:hover:not(:disabled){filter:brightness(1.06)}
   .go:active:not(:disabled){transform:translateY(1px)}
   .go:disabled{opacity:.4;cursor:not-allowed}
+  .ghost2{font-family:var(--mono);font-size:12.5px;color:var(--muted);background:transparent;border:1px solid var(--border);border-radius:10px;padding:11px 16px;cursor:pointer}
+  .ghost2:hover:not(:disabled){color:var(--ink);border-color:var(--coral)}
+  .ghost2:disabled{opacity:.4;cursor:not-allowed}
 
   .status{margin-top:16px;min-height:22px;font-family:var(--mono);font-size:12.5px;color:var(--muted);display:flex;align-items:center;gap:10px}
   .status.err{color:var(--coral)}
@@ -124,6 +136,11 @@
     <div class="device" id="device"><span class="dot"></span><span id="deviceText">detecting engine…</span></div>
   </header>
 
+  <div class="restore" id="restore">
+    <span id="restoreText">Restore your last session?</span>
+    <div class="rbtns"><button id="restoreYes">Restore</button><button id="restoreNo">Discard</button></div>
+  </div>
+
   <div class="scope" id="scope">
     <canvas id="wave"></canvas>
     <div class="corners"><span class="tl"></span><span class="tr"></span><span class="bl"></span><span class="br"></span></div>
@@ -167,6 +184,7 @@
       <label class="chk"><input type="checkbox" id="tr" /> Translate → English</label>
     </div>
     <div class="spacer"></div>
+    <button class="ghost2" id="reset" title="Clear the saved session and start over">New / clear</button>
     <button class="go" id="go" disabled>Transcribe</button>
   </div>
 
@@ -206,7 +224,7 @@ const $ = id => document.getElementById(id);
 const els = {
   scope:$("scope"), wave:$("wave"), drop:$("drop"), file:$("file"),
   readout:$("readout"), timecode:$("timecode"),
-  model:$("model"), lang:$("lang"), tr:$("tr"), go:$("go"),
+  model:$("model"), lang:$("lang"), tr:$("tr"), go:$("go"), reset:$("reset"),
   status:$("status"), bar:$("bar"), barFill:$("barFill"),
   player:$("player"), audioEl:$("audioEl"),
   out:$("out"), outBody:$("outBody"), copy:$("copy"),
@@ -214,6 +232,7 @@ const els = {
   optTimes:$("optTimes"), optSpeakers:$("optSpeakers"), optUK:$("optUK"),
   speakerLegend:$("speakerLegend"),
   device:$("device"), deviceText:$("deviceText"),
+  restore:$("restore"), restoreText:$("restoreText"), restoreYes:$("restoreYes"), restoreNo:$("restoreNo"),
 };
 
 const MODELS = { tiny:"onnx-community/whisper-tiny", base:"onnx-community/whisper-base", small:"onnx-community/whisper-small", turbo:"onnx-community/whisper-large-v3-turbo" };
@@ -224,8 +243,11 @@ els.deviceText.textContent = "engine: " + (hasWebGPU ? "WebGPU" : "WASM (CPU)");
 
 const SR = 16000, CHUNK = 30;            // 30-second windows (Whisper's native size)
 let audio=null, durationSec=0, fileName="", fileURL=null, busy=false;
+let sourceBlob=null, wakeLock=null;
 let TF=null; const pipes=new Map();
 let segments=[];                          // {id,start,end,text,speaker}
+let job={done:0,total:0,complete:true};   // transcription progress for resume
+let resumeFrom=0, idCounter=0;
 const SPK = ["A","B","C","D","E","F"];
 const speakerNames = {A:"Speaker A",B:"Speaker B",C:"Speaker C",D:"Speaker D",E:"Speaker E",F:"Speaker F"};
 
@@ -236,6 +258,18 @@ async function loadTF(){
   TF.env.allowLocalModels=false;
   return TF;
 }
+
+/* ---------- persistence (IndexedDB) — survives a mobile tab discard ---------- */
+const DB_NAME="oscribe-db", STORE="kv";
+function idb(){ return new Promise((res,rej)=>{ try{ const r=indexedDB.open(DB_NAME,1); r.onupgradeneeded=()=>r.result.createObjectStore(STORE); r.onsuccess=()=>res(r.result); r.onerror=()=>rej(r.error);}catch(e){rej(e);} }); }
+async function idbPut(k,v){ try{ const db=await idb(); await new Promise((res,rej)=>{ const tx=db.transaction(STORE,"readwrite"); tx.objectStore(STORE).put(v,k); tx.oncomplete=res; tx.onerror=()=>rej(tx.error);}); }catch(e){} }
+async function idbGet(k){ try{ const db=await idb(); return await new Promise((res,rej)=>{ const tx=db.transaction(STORE,"readonly"); const rq=tx.objectStore(STORE).get(k); rq.onsuccess=()=>res(rq.result??null); rq.onerror=()=>rej(rq.error);}); }catch(e){ return null; } }
+async function idbDel(k){ try{ const db=await idb(); await new Promise(res=>{ const tx=db.transaction(STORE,"readwrite"); tx.objectStore(STORE).delete(k); tx.oncomplete=res; tx.onerror=res;}); }catch(e){} }
+function persistAudio(){ return idbPut("audio",{ fileName, durationSec, blob:sourceBlob, peaks:peaks?Array.from(peaks):null }); }
+function persistWork(){ return idbPut("work",{ segments:segments.map(s=>({...s})), speakerNames:{...speakerNames}, progress:{...job}, opts:{model:els.model.value,lang:els.lang.value,tr:els.tr.checked,times:els.optTimes.checked,speakers:els.optSpeakers.checked,uk:els.optUK.checked}, ts:Date.now() }); }
+let persistTimer=null; function schedulePersist(){ clearTimeout(persistTimer); persistTimer=setTimeout(persistWork,500); }
+async function clearSaved(){ await idbDel("audio"); await idbDel("work"); }
+async function keepAwake(on){ try{ if(on){ if(navigator.wakeLock&&!wakeLock) wakeLock=await navigator.wakeLock.request("screen"); } else if(wakeLock){ await wakeLock.release(); wakeLock=null; } }catch(e){} }
 
 /* ---------- decode + resample ---------- */
 async function decodeToMono16k(f){
@@ -274,7 +308,9 @@ function setSweep(p){ lastSweep=p; drawWave(p); }
 /* ---------- load file ---------- */
 async function loadFile(f){
   if(busy||!f) return;
-  fileName=(f.name.replace(/\.[^.]+$/,"")||"transcript");
+  await clearSaved();
+  fileName=(f.name.replace(/\.[^.]+$/,"")||"transcript"); sourceBlob=f;
+  job={done:0,total:0,complete:true}; resumeFrom=0; idCounter=0; updateGoButton();
   setStatus("Decoding “"+f.name+"”…"); els.go.disabled=true;
   try{
     const {data,duration}=await decodeToMono16k(f);
@@ -283,7 +319,7 @@ async function loadFile(f){
     if(fileURL) URL.revokeObjectURL(fileURL);
     fileURL=URL.createObjectURL(f); els.audioEl.src=fileURL; els.player.classList.add("show");
     els.drop.classList.add("hide"); els.readout.textContent="SIGNAL · 16 kHz mono"; els.timecode.textContent=fmt(duration);
-    drawWave(-1);
+    drawWave(-1); persistAudio();
     setStatus("Ready · "+fmt(duration)+" of audio loaded. Press Transcribe.");
     els.go.disabled=false;
   }catch(e){ console.error(e); setError("Couldn't read that file. Try a standard mp3, wav, m4a, ogg or flac."); audio=null; peaks=null; els.drop.classList.remove("hide"); }
@@ -307,40 +343,55 @@ async function getPipe(key){
 
 /* ---------- transcribe (manual chunking → real progress + live streaming) ---------- */
 async function transcribe(){
-  if(!audio||busy) return;
-  busy=true; els.go.disabled=true; segments=[]; els.outBody.innerHTML=""; els.out.classList.remove("show");
+  if(busy) return;
+  if(!audio && !sourceBlob) return;
+  busy=true; els.go.disabled=true; keepAwake(true);
+  if(!audio){
+    try{ setStatus("Preparing audio…"); const d=await decodeToMono16k(sourceBlob); audio=d.data; durationSec=d.duration;
+      if(!peaks){ peaks=computePeaks(audio,Math.min(560,Math.max(120,Math.floor(cv.clientWidth/3)))); drawWave(-1);} }
+    catch(e){ setError("Couldn't decode the saved audio — reload the file."); busy=false; els.go.disabled=false; keepAwake(false); return; }
+  }
+  const total=Math.max(1,Math.ceil(audio.length/(CHUNK*SR)));
+  const resuming = resumeFrom>0 && resumeFrom<total && segments.length>0;
+  const startChunk = resuming ? resumeFrom : 0;
+  if(!resuming){ segments=[]; els.outBody.innerHTML=""; idCounter=0; }
+  els.out.classList.remove("show");
   for(const k in dlProg) delete dlProg[k];
-  els.bar.classList.add("show"); els.barFill.style.width="0%"; els.readout.textContent="TRANSCRIBING…"; setSweep(0);
+  els.bar.classList.add("show"); els.barFill.style.width=Math.round(startChunk/total*100)+"%"; els.readout.textContent="TRANSCRIBING…"; setSweep(startChunk/total);
+  job={done:startChunk,total,complete:false};
   const opts={ return_timestamps:true, task:els.tr.checked?"translate":"transcribe" };
   if(els.lang.value!=="auto") opts.language=els.lang.value;
   try{
-    setStatus("Loading model…");
+    setStatus(resuming?("Resuming from part "+(startChunk+1)+"/"+total+"…"):"Loading model…");
     const pipe=await getPipe(els.model.value);
     els.out.classList.add("show"); syncToggles();
-    const total=Math.max(1,Math.ceil(audio.length/(CHUNK*SR)));
-    const t0=performance.now(); let sid=0;
-    for(let i=0;i<total;i++){
+    const t0=performance.now();
+    for(let i=startChunk;i<total;i++){
       const start=i*CHUNK*SR, slice=audio.subarray(start, Math.min(start+CHUNK*SR,audio.length));
       const offset=i*CHUNK;
       const res=await pipe(slice,opts);
       const chunks=(res&&Array.isArray(res.chunks)&&res.chunks.length)?res.chunks:[{timestamp:[0,null],text:(res&&res.text)||""}];
       for(const c of chunks){
         const txt=(c.text||"").trim(); if(!txt) continue;
-        const seg={ id:"s"+(sid++), start:offset+(c.timestamp?.[0]??0), end:offset+(c.timestamp?.[1]??(c.timestamp?.[0]??0)+2), text:txt, speaker:null };
+        const seg={ id:"s"+(idCounter++), start:offset+(c.timestamp?.[0]??0), end:offset+(c.timestamp?.[1]??(c.timestamp?.[0]??0)+2), text:txt, speaker:null };
         segments.push(seg); appendRow(seg);
       }
       const done=i+1, frac=done/total; setSweep(frac); els.barFill.style.width=Math.round(frac*100)+"%";
-      const elapsed=(performance.now()-t0)/1000, eta=Math.max(0,Math.round(elapsed/done*(total-done)));
-      setStatus("Transcribing… "+done+"/"+total+" segments · ~"+(eta>=60?Math.ceil(eta/60)+"m":eta+"s")+" left");
+      const processed=done-startChunk, elapsed=(performance.now()-t0)/1000, eta=processed>0?Math.max(0,Math.round(elapsed/processed*(total-done))):0;
+      setStatus("Transcribing… part "+done+"/"+total+" · ~"+(eta>=60?Math.ceil(eta/60)+"m":eta+"s")+" left");
       els.outBody.scrollTop=els.outBody.scrollHeight;
+      job={done,total,complete:false}; persistWork();
       await new Promise(r=>setTimeout(r,0)); // yield to keep UI responsive
     }
+    job={done:total,total,complete:true}; resumeFrom=0; updateGoButton();
     setSweep(1); els.readout.textContent="DONE"; els.bar.classList.remove("show");
     setStatus(segments.length? "Done · "+segments.length+" segments. Play it back and edit any line." : "No speech detected.");
+    persistWork();
   }catch(e){
     console.error(e); els.readout.textContent="ERROR"; els.bar.classList.remove("show"); setSweep(-1);
+    if(job.done>0 && job.done<job.total){ resumeFrom=job.done; updateGoButton(); persistWork(); }
     setError(errMessage(e));
-  }finally{ busy=false; els.go.disabled=false; }
+  }finally{ busy=false; els.go.disabled=false; keepAwake(false); }
 }
 function errMessage(err){
   const m=String(err?.message||err||"");
@@ -355,7 +406,7 @@ function speakerSelect(seg){
   const none=document.createElement("option"); none.value=""; none.textContent="—"; sel.appendChild(none);
   for(const k of SPK){ const o=document.createElement("option"); o.value=k; o.textContent=speakerNames[k]; sel.appendChild(o); }
   sel.value=seg.speaker||"";
-  sel.addEventListener("change",()=>{ seg.speaker=sel.value||null; });
+  sel.addEventListener("change",()=>{ seg.speaker=sel.value||null; schedulePersist(); });
   return sel;
 }
 function appendRow(seg){
@@ -366,7 +417,7 @@ function appendRow(seg){
   t.addEventListener("click",()=>{ if(els.audioEl.src){ els.audioEl.currentTime=seg.start; els.audioEl.play(); } });
   const sp=speakerSelect(seg);
   const txt=document.createElement("div"); txt.className="txt"; txt.contentEditable="true"; txt.spellcheck=true; txt.textContent=seg.text;
-  txt.addEventListener("input",()=>{ seg.text=txt.textContent; });
+  txt.addEventListener("input",()=>{ seg.text=txt.textContent; schedulePersist(); });
   row.appendChild(t); row.appendChild(sp); row.appendChild(txt);
   els.outBody.appendChild(row);
 }
@@ -377,7 +428,7 @@ function syncToggles(){
 function buildLegend(){
   els.speakerLegend.innerHTML="";
   for(const k of SPK){ const wrap=document.createElement("label"); wrap.className="sname"; wrap.textContent=k+" ";
-    const inp=document.createElement("input"); inp.value=speakerNames[k]; inp.addEventListener("input",()=>{ speakerNames[k]=inp.value||("Speaker "+k); refreshSpeakerOptions(); });
+    const inp=document.createElement("input"); inp.value=speakerNames[k]; inp.addEventListener("input",()=>{ speakerNames[k]=inp.value||("Speaker "+k); refreshSpeakerOptions(); schedulePersist(); });
     wrap.appendChild(inp); els.speakerLegend.appendChild(wrap); }
 }
 function refreshSpeakerOptions(){ els.outBody.querySelectorAll(".seg .sp").forEach(sel=>{ const cur=sel.value; [...sel.options].forEach(o=>{ if(o.value) o.textContent=speakerNames[o.value]; }); sel.value=cur; }); }
@@ -428,16 +479,70 @@ els.scope.addEventListener("drop",e=>{ const f=e.dataTransfer?.files?.[0]; if(f)
 els.go.addEventListener("click",transcribe);
 els.model.addEventListener("change",()=>{ const heavy=els.model.value==="turbo"; const smallDev=(navigator.deviceMemory&&navigator.deviceMemory<=6)||window.matchMedia("(pointer:coarse)").matches; if(heavy&&smallDev) setStatus("Heads-up: “Best · turbo” is ~1.5 GB and needs a desktop GPU. On a phone, choose “Accurate · small”."); else if(audio&&!busy) setStatus("Ready · "+fmt(durationSec)+" of audio loaded. Press Transcribe."); });
 
-els.optTimes.addEventListener("change",syncToggles);
-els.optSpeakers.addEventListener("change",syncToggles);
+els.optTimes.addEventListener("change",()=>{ syncToggles(); schedulePersist(); });
+els.optSpeakers.addEventListener("change",()=>{ syncToggles(); schedulePersist(); });
+els.optUK.addEventListener("change",schedulePersist);
 els.copy.addEventListener("click",async()=>{ try{ await navigator.clipboard.writeText(buildTxt()); els.copy.textContent="Copied"; setTimeout(()=>els.copy.textContent="Copy",1400);}catch{} });
 els.dlTxt.addEventListener("click",()=>download(buildTxt(),"txt","text/plain"));
 els.dlSrt.addEventListener("click",()=>download(buildSrt(),"srt","text/plain"));
 els.dlVtt.addEventListener("click",()=>download(buildVtt(),"vtt","text/vtt"));
 
+function updateGoButton(){ els.go.textContent = (resumeFrom>0 && resumeFrom<job.total) ? ("Resume · "+resumeFrom+"/"+job.total) : "Transcribe"; }
+
+function resetAll(){
+  if(busy) return;
+  clearSaved();
+  audio=null; sourceBlob=null; peaks=null; segments=[]; durationSec=0; fileName="";
+  idCounter=0; resumeFrom=0; job={done:0,total:0,complete:true};
+  if(fileURL){ URL.revokeObjectURL(fileURL); fileURL=null; }
+  els.audioEl.removeAttribute("src"); try{ els.audioEl.load(); }catch{} els.player.classList.remove("show");
+  els.out.classList.remove("show"); els.outBody.innerHTML=""; els.speakerLegend.classList.remove("show");
+  els.drop.classList.remove("hide"); els.readout.textContent="NO SIGNAL"; els.timecode.textContent="";
+  els.bar.classList.remove("show"); els.barFill.style.width="0%"; els.restore.classList.remove("show");
+  els.file.value=""; els.go.disabled=true; updateGoButton(); drawWave(-1);
+  setStatus("Cleared. Pick an audio file to begin.");
+}
+els.reset.addEventListener("click",resetAll);
+
+/* restore a discarded/refreshed session */
+async function doRestore(audioRec,work){
+  if(audioRec){
+    fileName=audioRec.fileName||"transcript"; durationSec=audioRec.durationSec||0;
+    if(audioRec.peaks) peaks=Float32Array.from(audioRec.peaks);
+    if(audioRec.blob){ sourceBlob=audioRec.blob; if(fileURL)URL.revokeObjectURL(fileURL); fileURL=URL.createObjectURL(audioRec.blob); els.audioEl.src=fileURL; els.player.classList.add("show"); }
+    els.drop.classList.add("hide"); els.readout.textContent="SIGNAL · 16 kHz mono"; els.timecode.textContent=fmt(durationSec); drawWave(-1);
+  }
+  if(work){
+    if(work.opts){ els.model.value=work.opts.model||els.model.value; els.lang.value=work.opts.lang||els.lang.value; els.tr.checked=!!work.opts.tr; els.optTimes.checked=work.opts.times!==false; els.optSpeakers.checked=!!work.opts.speakers; els.optUK.checked=!!work.opts.uk; }
+    if(work.speakerNames) Object.assign(speakerNames,work.speakerNames); buildLegend();
+    segments=(work.segments||[]).map(s=>({...s})); idCounter=segments.length;
+    els.outBody.innerHTML=""; segments.forEach(appendRow);
+    if(segments.length){ els.out.classList.add("show"); syncToggles(); }
+    if(work.progress){ job={done:work.progress.done||0,total:work.progress.total||0,complete:work.progress.complete!==false};
+      if(!job.complete && job.done>0 && job.done<job.total) resumeFrom=job.done; }
+  }
+  updateGoButton();
+  els.go.disabled=!(audio||sourceBlob);
+  if(resumeFrom>0) setStatus("Restored — job was interrupted at part "+resumeFrom+"/"+job.total+". Press “Resume” to finish from there.");
+  else setStatus("Restored your last session"+(audio?"":" — audio re-decodes when you press Transcribe")+". Edit, play back, or export.");
+}
+async function tryRestore(){
+  const audioRec=await idbGet("audio"), work=await idbGet("work");
+  const n=(work&&work.segments)?work.segments.length:0;
+  const interrupted=work&&work.progress&&work.progress.complete===false&&work.progress.done<work.progress.total;
+  if(!audioRec && !n) return;
+  els.restoreText.textContent=(interrupted?"Resume your interrupted job":"Restore your last session")+(audioRec?.fileName?(" — “"+audioRec.fileName+"”"):"")+(n?(" · "+n+" segments"):"")+"?";
+  els.restore.classList.add("show");
+  els.restoreYes.onclick=async()=>{ els.restore.classList.remove("show"); await doRestore(audioRec,work); };
+  els.restoreNo.onclick=async()=>{ els.restore.classList.remove("show"); await clearSaved(); };
+}
+document.addEventListener("visibilitychange",()=>{ if(document.visibilityState==="hidden"){ persistWork(); } else if(busy){ keepAwake(true); } });
+window.addEventListener("pagehide",()=>{ persistWork(); });
+
 buildLegend();
 window.addEventListener("resize",sizeCanvas);
 sizeCanvas(); drawWave(-1);
+tryRestore();
 </script>
 </body>
 </html>
