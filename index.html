@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Oscribe — audio in, text out</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg:#081A1E; --panel:#0E2429; --panel-2:#0B1F23;
+    --grid:rgba(52,224,180,.09); --line:rgba(52,224,180,.16);
+    --ink:#EAF6F2; --muted:#84A8A0;
+    --mint:#34E0B4; --amber:#FFB454; --amber-dim:rgba(255,180,84,.14);
+    --coral:#FF6B6B; --border:rgba(132,168,160,.18);
+    --mono:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+    --disp:"Space Grotesk",system-ui,sans-serif;
+    --body:"Inter",system-ui,-apple-system,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0}
+  body{
+    background:radial-gradient(1200px 600px at 70% -10%, rgba(52,224,180,.06), transparent 60%),var(--bg);
+    color:var(--ink); font-family:var(--body); -webkit-font-smoothing:antialiased; line-height:1.5; min-height:100vh;
+  }
+  .wrap{max-width:920px;margin:0 auto;padding:28px 20px 90px}
+
+  header{display:flex;align-items:baseline;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:22px}
+  .brand{display:flex;align-items:baseline;gap:12px}
+  .mark{font-family:var(--disp);font-weight:700;font-size:26px;letter-spacing:-.5px}
+  .mark b{color:var(--amber)}
+  .tag{font-family:var(--mono);font-size:12px;color:var(--muted)}
+  .device{font-family:var(--mono);font-size:11.5px;color:var(--muted);border:1px solid var(--border);border-radius:999px;padding:5px 11px;white-space:nowrap}
+  .device .dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--muted);margin-right:7px;vertical-align:middle}
+  .device.on .dot{background:var(--mint);box-shadow:0 0 8px var(--mint)}
+
+  .scope{position:relative;border:1px solid var(--border);border-radius:14px;overflow:hidden;background:linear-gradient(180deg,var(--panel),var(--panel-2));box-shadow:inset 0 0 60px rgba(0,0,0,.35)}
+  .scope canvas{display:block;width:100%;height:230px}
+  .scope .corners span{position:absolute;width:10px;height:10px;border:1px solid var(--line)}
+  .corners .tl{top:10px;left:10px;border-right:0;border-bottom:0}
+  .corners .tr{top:10px;right:10px;border-left:0;border-bottom:0}
+  .corners .bl{bottom:10px;left:10px;border-right:0;border-top:0}
+  .corners .br{bottom:10px;right:10px;border-left:0;border-top:0}
+  .scope .readout{position:absolute;left:14px;top:12px;font-family:var(--mono);font-size:11px;color:var(--mint);opacity:.8;pointer-events:none}
+  .scope .timecode{position:absolute;right:14px;bottom:12px;font-family:var(--mono);font-size:11px;color:var(--muted);pointer-events:none}
+
+  .drop{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;text-align:center;cursor:pointer;transition:background .15s}
+  .drop.hide{display:none}
+  .drop.over{background:rgba(52,224,180,.06)}
+  .drop .icon{width:40px;height:40px;color:var(--mint);opacity:.85}
+  .drop h2{font-family:var(--disp);font-weight:500;font-size:18px;margin:6px 0 0}
+  .drop p{font-family:var(--mono);font-size:12px;color:var(--muted);margin:0}
+
+  .controls{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-top:14px}
+  .field{display:flex;flex-direction:column;gap:5px}
+  .field label{font-family:var(--mono);font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+  select{font-family:var(--mono);font-size:13px;color:var(--ink);background:var(--panel);border:1px solid var(--border);border-radius:9px;padding:9px 11px;min-width:122px;cursor:pointer;appearance:none;background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%);background-position:calc(100% - 16px) 16px,calc(100% - 11px) 16px;background-size:5px 5px,5px 5px;background-repeat:no-repeat;padding-right:30px}
+  select.sm{min-width:auto;padding:6px 26px 6px 9px;font-size:12px;background-position:calc(100% - 13px) 13px,calc(100% - 8px) 13px}
+  select:focus-visible,button:focus-visible,[contenteditable]:focus-visible{outline:2px solid var(--amber);outline-offset:2px}
+  .toggles{display:flex;gap:16px;align-items:center;margin-left:2px;flex-wrap:wrap}
+  .chk{display:flex;align-items:center;gap:7px;font-family:var(--mono);font-size:12px;color:var(--muted);cursor:pointer;user-select:none}
+  .chk input{accent-color:var(--mint);width:15px;height:15px;cursor:pointer}
+  .spacer{flex:1 1 auto;min-width:8px}
+  .go{font-family:var(--disp);font-weight:700;font-size:15px;color:#08201A;background:var(--amber);border:0;border-radius:10px;padding:12px 22px;cursor:pointer;transition:transform .08s,filter .15s,opacity .15s}
+  .go:hover:not(:disabled){filter:brightness(1.06)}
+  .go:active:not(:disabled){transform:translateY(1px)}
+  .go:disabled{opacity:.4;cursor:not-allowed}
+
+  .status{margin-top:16px;min-height:22px;font-family:var(--mono);font-size:12.5px;color:var(--muted);display:flex;align-items:center;gap:10px}
+  .status.err{color:var(--coral)}
+  .bar{height:4px;background:rgba(132,168,160,.16);border-radius:99px;overflow:hidden;margin-top:8px;display:none}
+  .bar.show{display:block}
+  .bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--mint),var(--amber));transition:width .25s}
+
+  /* audio player */
+  .player{display:none;margin-top:18px;align-items:center;gap:12px;border:1px solid var(--border);border-radius:12px;background:var(--panel);padding:10px 14px}
+  .player.show{display:flex}
+  .player audio{width:100%;height:38px}
+
+  /* transcript */
+  .out{margin-top:20px;border:1px solid var(--border);border-radius:14px;background:var(--panel-2);overflow:hidden;display:none}
+  .out.show{display:block}
+  .out .head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:13px 16px;border-bottom:1px solid var(--border);flex-wrap:wrap}
+  .out .head h3{margin:0;font-family:var(--mono);font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);font-weight:500}
+  .out .head .acts{display:flex;gap:7px;flex-wrap:wrap}
+  .out .head button{font-family:var(--mono);font-size:12px;color:var(--muted);background:transparent;border:1px solid var(--border);border-radius:7px;padding:6px 11px;cursor:pointer}
+  .out .head button:hover{color:var(--ink);border-color:var(--mint)}
+  .optbar{display:flex;gap:16px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--border);background:rgba(0,0,0,.12)}
+  .hint{font-family:var(--mono);font-size:11px;color:var(--muted);padding:8px 16px 0}
+  .body{padding:8px 8px 16px;max-height:52vh;overflow:auto}
+
+  .seg{display:flex;gap:10px;align-items:flex-start;padding:7px 8px;border-radius:8px}
+  .seg:hover{background:rgba(52,224,180,.04)}
+  .seg.playing{background:var(--amber-dim)}
+  .seg .t{font-family:var(--mono);font-size:11px;color:var(--amber);background:transparent;border:0;cursor:pointer;padding:3px 0;white-space:nowrap;flex:0 0 auto;min-width:46px;text-align:right}
+  .seg.notime .t{display:none}
+  .seg .sp{flex:0 0 auto}
+  .seg.nospk .sp{display:none}
+  .seg .txt{flex:1 1 auto;font-size:15.5px;line-height:1.55;outline:none;border-radius:5px;padding:2px 4px;min-width:0}
+  .seg .txt:focus{background:rgba(52,224,180,.07)}
+
+  .speakers{display:none;gap:8px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--border)}
+  .speakers.show{display:flex}
+  .speakers .sname{display:flex;align-items:center;gap:6px;font-family:var(--mono);font-size:11px;color:var(--muted)}
+  .speakers .sname input{font-family:var(--body);font-size:13px;color:var(--ink);background:var(--panel);border:1px solid var(--border);border-radius:7px;padding:5px 9px;width:130px}
+
+  footer{margin-top:28px;font-family:var(--mono);font-size:11.5px;color:var(--muted);line-height:1.7}
+  footer .priv{color:var(--mint)}
+  a{color:var(--mint)}
+
+  @media (max-width:560px){
+    .scope canvas{height:190px}
+    .spacer{display:none}
+    .go{flex:1 1 100%}
+  }
+  @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand"><div class="mark">Os<b>cribe</b></div><div class="tag">audio in · text out</div></div>
+    <div class="device" id="device"><span class="dot"></span><span id="deviceText">detecting engine…</span></div>
+  </header>
+
+  <div class="scope" id="scope">
+    <canvas id="wave"></canvas>
+    <div class="corners"><span class="tl"></span><span class="tr"></span><span class="bl"></span><span class="br"></span></div>
+    <div class="readout" id="readout">NO SIGNAL</div>
+    <div class="timecode" id="timecode"></div>
+    <div class="drop" id="drop">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+      <h2>Drop an audio file — or click to browse</h2>
+      <p>mp3 · wav · m4a · ogg · flac · aac</p>
+    </div>
+  </div>
+  <input type="file" id="file" accept="audio/*,video/*" hidden />
+
+  <div class="controls">
+    <div class="field">
+      <label for="model">Model</label>
+      <select id="model">
+        <option value="tiny">Fast · tiny</option>
+        <option value="base">Balanced · base</option>
+        <option value="small" selected>Accurate · small</option>
+        <option value="turbo">Best · large-v3-turbo</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="lang">Language</label>
+      <select id="lang">
+        <option value="english" selected>English (UK · Indian · Filipino)</option>
+        <option value="auto">Auto-detect</option>
+        <option value="swedish">Swedish</option><option value="arabic">Arabic</option>
+        <option value="ukrainian">Ukrainian</option><option value="spanish">Spanish</option>
+        <option value="french">French</option><option value="german">German</option>
+        <option value="finnish">Finnish</option><option value="norwegian">Norwegian</option>
+        <option value="danish">Danish</option><option value="italian">Italian</option>
+        <option value="dutch">Dutch</option><option value="polish">Polish</option>
+        <option value="portuguese">Portuguese</option><option value="russian">Russian</option>
+        <option value="turkish">Turkish</option><option value="urdu">Urdu</option>
+        <option value="hindi">Hindi</option><option value="chinese">Chinese</option><option value="japanese">Japanese</option>
+      </select>
+    </div>
+    <div class="toggles">
+      <label class="chk"><input type="checkbox" id="tr" /> Translate → English</label>
+    </div>
+    <div class="spacer"></div>
+    <button class="go" id="go" disabled>Transcribe</button>
+  </div>
+
+  <div class="status" id="status" aria-live="polite">Pick an audio file to begin.</div>
+  <div class="bar" id="bar"><i id="barFill"></i></div>
+
+  <div class="player" id="player"><audio id="audioEl" controls preload="metadata"></audio></div>
+
+  <section class="out" id="out">
+    <div class="head">
+      <h3>Transcript — editable</h3>
+      <div class="acts">
+        <button id="copy">Copy</button>
+        <button id="dlTxt">.txt</button>
+        <button id="dlSrt">.srt</button>
+        <button id="dlVtt">.vtt</button>
+      </div>
+    </div>
+    <div class="optbar">
+      <label class="chk"><input type="checkbox" id="optTimes" checked /> Show times</label>
+      <label class="chk"><input type="checkbox" id="optSpeakers" /> Speakers</label>
+      <label class="chk"><input type="checkbox" id="optUK" /> UK spelling (in copy / export)</label>
+    </div>
+    <div class="speakers" id="speakerLegend"></div>
+    <p class="hint">Tap a timecode to jump there · the playing line highlights · click any text to edit.</p>
+    <div class="body" id="outBody"></div>
+  </section>
+
+  <footer>
+    <span class="priv">● Private by design.</span> Audio is decoded and transcribed entirely on this device — nothing is uploaded.<br>
+    Tuned for UK · Indian · Filipino English (language pinned to English). On a phone use <b style="color:var(--ink)">Accurate · small</b>; <b style="color:var(--ink)">Best · turbo</b> needs a desktop GPU. WebGPU (Chrome / Edge) runs fastest.
+  </footer>
+</div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const els = {
+  scope:$("scope"), wave:$("wave"), drop:$("drop"), file:$("file"),
+  readout:$("readout"), timecode:$("timecode"),
+  model:$("model"), lang:$("lang"), tr:$("tr"), go:$("go"),
+  status:$("status"), bar:$("bar"), barFill:$("barFill"),
+  player:$("player"), audioEl:$("audioEl"),
+  out:$("out"), outBody:$("outBody"), copy:$("copy"),
+  dlTxt:$("dlTxt"), dlSrt:$("dlSrt"), dlVtt:$("dlVtt"),
+  optTimes:$("optTimes"), optSpeakers:$("optSpeakers"), optUK:$("optUK"),
+  speakerLegend:$("speakerLegend"),
+  device:$("device"), deviceText:$("deviceText"),
+};
+
+const MODELS = { tiny:"onnx-community/whisper-tiny", base:"onnx-community/whisper-base", small:"onnx-community/whisper-small", turbo:"onnx-community/whisper-large-v3-turbo" };
+const hasWebGPU = (typeof navigator!=="undefined") && ("gpu" in navigator);
+const DEVICE = hasWebGPU ? "webgpu" : "wasm";
+els.device.classList.add("on");
+els.deviceText.textContent = "engine: " + (hasWebGPU ? "WebGPU" : "WASM (CPU)");
+
+const SR = 16000, CHUNK = 30;            // 30-second windows (Whisper's native size)
+let audio=null, durationSec=0, fileName="", fileURL=null, busy=false;
+let TF=null; const pipes=new Map();
+let segments=[];                          // {id,start,end,text,speaker}
+const SPK = ["A","B","C","D","E","F"];
+const speakerNames = {A:"Speaker A",B:"Speaker B",C:"Speaker C",D:"Speaker D",E:"Speaker E",F:"Speaker F"};
+
+async function loadTF(){
+  if(TF) return TF;
+  setStatus("Loading transcription engine…");
+  TF = await import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1");
+  TF.env.allowLocalModels=false;
+  return TF;
+}
+
+/* ---------- decode + resample ---------- */
+async function decodeToMono16k(f){
+  const buf=await f.arrayBuffer();
+  const AC=window.AudioContext||window.webkitAudioContext;
+  const ctx=new AC(); let decoded;
+  try{ decoded=await ctx.decodeAudioData(buf.slice(0)); } finally{ ctx.close&&ctx.close(); }
+  const len=Math.max(1,Math.ceil(decoded.duration*SR));
+  const off=new OfflineAudioContext(1,len,SR);
+  const src=off.createBufferSource(); src.buffer=decoded; src.connect(off.destination); src.start();
+  const rendered=await off.startRendering();
+  return { data:rendered.getChannelData(0), duration:decoded.duration };
+}
+
+/* ---------- waveform ---------- */
+const cv=els.wave, cx=cv.getContext("2d");
+let peaks=null, lastSweep=-1;
+function sizeCanvas(){ const r=cv.getBoundingClientRect(); const dpr=Math.min(window.devicePixelRatio||1,2); cv.width=Math.floor(r.width*dpr); cv.height=Math.floor(r.height*dpr); cx.setTransform(dpr,0,0,dpr,0,0); drawWave(lastSweep); }
+function computePeaks(data,bars){ const out=new Float32Array(bars); const step=Math.floor(data.length/bars)||1; for(let i=0;i<bars;i++){ let mx=0; const s=i*step,e=Math.min(s+step,data.length); for(let j=s;j<e;j++){ const v=Math.abs(data[j]); if(v>mx)mx=v; } out[i]=mx; } return out; }
+function drawWave(sweep=-1){
+  const w=cv.clientWidth,h=cv.clientHeight,mid=h/2; cx.clearRect(0,0,w,h);
+  cx.strokeStyle="rgba(52,224,180,.09)"; cx.lineWidth=1;
+  for(let x=0;x<=w;x+=Math.max(28,w/24)){ cx.beginPath();cx.moveTo(x,0);cx.lineTo(x,h);cx.stroke(); }
+  for(let y=0;y<=h;y+=h/4){ cx.beginPath();cx.moveTo(0,y);cx.lineTo(w,y);cx.stroke(); }
+  cx.strokeStyle="rgba(52,224,180,.18)";cx.beginPath();cx.moveTo(0,mid);cx.lineTo(w,mid);cx.stroke();
+  if(!peaks)return;
+  const bars=peaks.length, sweepX=sweep>=0?sweep*w:-1, bw=Math.max(1,w/bars-1);
+  for(let i=0;i<bars;i++){ const x=i*(w/bars); const amp=Math.pow(peaks[i],0.7); const bh=Math.max(1.2,amp*(h*0.46)); cx.fillStyle=(sweepX>=0&&x<=sweepX)?"rgba(255,180,84,.92)":"rgba(52,224,180,.85)"; cx.fillRect(x,mid-bh,bw,bh*2); }
+  if(sweepX>=0){ cx.strokeStyle="rgba(255,180,84,.95)";cx.lineWidth=2;cx.beginPath();cx.moveTo(sweepX,6);cx.lineTo(sweepX,h-6);cx.stroke(); }
+}
+function fmt(s){ s=Math.max(0,s); const m=Math.floor(s/60), ss=Math.floor(s%60); return m+":"+String(ss).padStart(2,"0"); }
+
+/* progress-driven sweep (now reflects real chunk progress) */
+function setSweep(p){ lastSweep=p; drawWave(p); }
+
+/* ---------- load file ---------- */
+async function loadFile(f){
+  if(busy||!f) return;
+  fileName=(f.name.replace(/\.[^.]+$/,"")||"transcript");
+  setStatus("Decoding “"+f.name+"”…"); els.go.disabled=true;
+  try{
+    const {data,duration}=await decodeToMono16k(f);
+    audio=data; durationSec=duration;
+    peaks=computePeaks(audio,Math.min(560,Math.max(120,Math.floor(cv.clientWidth/3))));
+    if(fileURL) URL.revokeObjectURL(fileURL);
+    fileURL=URL.createObjectURL(f); els.audioEl.src=fileURL; els.player.classList.add("show");
+    els.drop.classList.add("hide"); els.readout.textContent="SIGNAL · 16 kHz mono"; els.timecode.textContent=fmt(duration);
+    drawWave(-1);
+    setStatus("Ready · "+fmt(duration)+" of audio loaded. Press Transcribe.");
+    els.go.disabled=false;
+  }catch(e){ console.error(e); setError("Couldn't read that file. Try a standard mp3, wav, m4a, ogg or flac."); audio=null; peaks=null; els.drop.classList.remove("hide"); }
+}
+
+/* ---------- model load ---------- */
+const dlProg={};
+function progress_callback(x){ if(x.status==="progress"&&x.total){ dlProg[x.file]={loaded:x.loaded,total:x.total}; let l=0,t=0; for(const k in dlProg){l+=dlProg[k].loaded;t+=dlProg[k].total;} const pct=t?Math.min(99,Math.round(l/t*100)):0; els.bar.classList.add("show"); els.barFill.style.width=pct+"%"; setStatus("Downloading model… "+pct+"% (cached after first run)"); } }
+async function getPipe(key){
+  if(pipes.has(key)) return pipes.get(key);
+  const {pipeline}=await loadTF(); const id=MODELS[key];
+  for(const dev of (DEVICE==="webgpu"?["webgpu","wasm"]:["wasm"])){
+    try{
+      const dtype=dev==="webgpu"?{encoder_model:"fp32",decoder_model_merged:(key==="turbo"?"q4":"fp16")}:"q8";
+      const p=await pipeline("automatic-speech-recognition",id,{device:dev,dtype,progress_callback});
+      if(dev!==DEVICE) els.deviceText.textContent="engine: WASM (CPU)";
+      pipes.set(key,p); return p;
+    }catch(e){ console.warn("load failed on "+dev,e); if(dev==="wasm") throw e; }
+  }
+}
+
+/* ---------- transcribe (manual chunking → real progress + live streaming) ---------- */
+async function transcribe(){
+  if(!audio||busy) return;
+  busy=true; els.go.disabled=true; segments=[]; els.outBody.innerHTML=""; els.out.classList.remove("show");
+  for(const k in dlProg) delete dlProg[k];
+  els.bar.classList.add("show"); els.barFill.style.width="0%"; els.readout.textContent="TRANSCRIBING…"; setSweep(0);
+  const opts={ return_timestamps:true, task:els.tr.checked?"translate":"transcribe" };
+  if(els.lang.value!=="auto") opts.language=els.lang.value;
+  try{
+    setStatus("Loading model…");
+    const pipe=await getPipe(els.model.value);
+    els.out.classList.add("show"); syncToggles();
+    const total=Math.max(1,Math.ceil(audio.length/(CHUNK*SR)));
+    const t0=performance.now(); let sid=0;
+    for(let i=0;i<total;i++){
+      const start=i*CHUNK*SR, slice=audio.subarray(start, Math.min(start+CHUNK*SR,audio.length));
+      const offset=i*CHUNK;
+      const res=await pipe(slice,opts);
+      const chunks=(res&&Array.isArray(res.chunks)&&res.chunks.length)?res.chunks:[{timestamp:[0,null],text:(res&&res.text)||""}];
+      for(const c of chunks){
+        const txt=(c.text||"").trim(); if(!txt) continue;
+        const seg={ id:"s"+(sid++), start:offset+(c.timestamp?.[0]??0), end:offset+(c.timestamp?.[1]??(c.timestamp?.[0]??0)+2), text:txt, speaker:null };
+        segments.push(seg); appendRow(seg);
+      }
+      const done=i+1, frac=done/total; setSweep(frac); els.barFill.style.width=Math.round(frac*100)+"%";
+      const elapsed=(performance.now()-t0)/1000, eta=Math.max(0,Math.round(elapsed/done*(total-done)));
+      setStatus("Transcribing… "+done+"/"+total+" segments · ~"+(eta>=60?Math.ceil(eta/60)+"m":eta+"s")+" left");
+      els.outBody.scrollTop=els.outBody.scrollHeight;
+      await new Promise(r=>setTimeout(r,0)); // yield to keep UI responsive
+    }
+    setSweep(1); els.readout.textContent="DONE"; els.bar.classList.remove("show");
+    setStatus(segments.length? "Done · "+segments.length+" segments. Play it back and edit any line." : "No speech detected.");
+  }catch(e){
+    console.error(e); els.readout.textContent="ERROR"; els.bar.classList.remove("show"); setSweep(-1);
+    setError(errMessage(e));
+  }finally{ busy=false; els.go.disabled=false; }
+}
+function errMessage(err){
+  const m=String(err?.message||err||"");
+  if(/fetch|network|Failed to load|CORS|ERR_/i.test(m)) return "Couldn't download the model. Check your connection — this page must be served from a URL (deployed or a local server), not opened via file://.";
+  if(/out of memory|device lost|allocat|RangeError|buffer/i.test(m)) return "Ran out of memory loading this model — too large for this device. Switch to “Accurate · small” (or “Balanced · base”).";
+  return "Transcription failed: "+m;
+}
+
+/* ---------- transcript rendering + editing ---------- */
+function speakerSelect(seg){
+  const sel=document.createElement("select"); sel.className="sm sp";
+  const none=document.createElement("option"); none.value=""; none.textContent="—"; sel.appendChild(none);
+  for(const k of SPK){ const o=document.createElement("option"); o.value=k; o.textContent=speakerNames[k]; sel.appendChild(o); }
+  sel.value=seg.speaker||"";
+  sel.addEventListener("change",()=>{ seg.speaker=sel.value||null; });
+  return sel;
+}
+function appendRow(seg){
+  const row=document.createElement("div"); row.className="seg"; row.dataset.id=seg.id;
+  if(!els.optTimes.checked) row.classList.add("notime");
+  if(!els.optSpeakers.checked) row.classList.add("nospk");
+  const t=document.createElement("button"); t.className="t"; t.textContent="["+fmt(seg.start)+"]"; t.title="Jump to "+fmt(seg.start);
+  t.addEventListener("click",()=>{ if(els.audioEl.src){ els.audioEl.currentTime=seg.start; els.audioEl.play(); } });
+  const sp=speakerSelect(seg);
+  const txt=document.createElement("div"); txt.className="txt"; txt.contentEditable="true"; txt.spellcheck=true; txt.textContent=seg.text;
+  txt.addEventListener("input",()=>{ seg.text=txt.textContent; });
+  row.appendChild(t); row.appendChild(sp); row.appendChild(txt);
+  els.outBody.appendChild(row);
+}
+function syncToggles(){
+  els.outBody.querySelectorAll(".seg").forEach(r=>{ r.classList.toggle("notime",!els.optTimes.checked); r.classList.toggle("nospk",!els.optSpeakers.checked); });
+  els.speakerLegend.classList.toggle("show",els.optSpeakers.checked);
+}
+function buildLegend(){
+  els.speakerLegend.innerHTML="";
+  for(const k of SPK){ const wrap=document.createElement("label"); wrap.className="sname"; wrap.textContent=k+" ";
+    const inp=document.createElement("input"); inp.value=speakerNames[k]; inp.addEventListener("input",()=>{ speakerNames[k]=inp.value||("Speaker "+k); refreshSpeakerOptions(); });
+    wrap.appendChild(inp); els.speakerLegend.appendChild(wrap); }
+}
+function refreshSpeakerOptions(){ els.outBody.querySelectorAll(".seg .sp").forEach(sel=>{ const cur=sel.value; [...sel.options].forEach(o=>{ if(o.value) o.textContent=speakerNames[o.value]; }); sel.value=cur; }); }
+
+/* playback highlight */
+els.audioEl.addEventListener("timeupdate",()=>{
+  const cur=els.audioEl.currentTime; let active=null;
+  for(const s of segments){ if(cur>=s.start && cur<s.end){ active=s.id; break; } }
+  els.outBody.querySelectorAll(".seg.playing").forEach(r=>{ if(r.dataset.id!==active) r.classList.remove("playing"); });
+  if(active){ const row=els.outBody.querySelector('.seg[data-id="'+active+'"]'); if(row&&!row.classList.contains("playing")){ row.classList.add("playing"); const rb=els.outBody.getBoundingClientRect(), rr=row.getBoundingClientRect(); if(rr.top<rb.top||rr.bottom>rb.bottom) row.scrollIntoView({block:"center"}); } }
+});
+
+/* ---------- exports ---------- */
+const UK={ color:"colour",colors:"colours",colored:"coloured",coloring:"colouring",favor:"favour",favors:"favours",favorite:"favourite",favorites:"favourites",honor:"honour",honored:"honoured",labor:"labour",neighbor:"neighbour",neighbors:"neighbours",behavior:"behaviour",behaviors:"behaviours",flavor:"flavour",flavors:"flavours",humor:"humour",rumor:"rumour",odor:"odour",vapor:"vapour",savior:"saviour",harbor:"harbour",rigor:"rigour",vigor:"vigour",
+  center:"centre",centers:"centres",centered:"centred",meter:"metre",meters:"metres",liter:"litre",liters:"litres",theater:"theatre",theaters:"theatres",fiber:"fibre",fibers:"fibres",
+  organize:"organise",organized:"organised",organizing:"organising",organization:"organisation",organizations:"organisations",realize:"realise",realized:"realised",realizing:"realising",recognize:"recognise",recognized:"recognised",recognizing:"recognising",analyze:"analyse",analyzed:"analysed",analyzing:"analysing",apologize:"apologise",apologized:"apologised",emphasize:"emphasise",emphasized:"emphasised",criticize:"criticise",criticized:"criticised",summarize:"summarise",summarized:"summarised",specialize:"specialise",specialized:"specialised",minimize:"minimise",minimized:"minimised",maximize:"maximise",maximized:"maximised",prioritize:"prioritise",prioritized:"prioritised",utilize:"utilise",utilized:"utilised",categorize:"categorise",customize:"customise",customized:"customised",finalize:"finalise",finalized:"finalised",optimize:"optimise",optimized:"optimised",authorize:"authorise",authorized:"authorised",
+  defense:"defence",offense:"offence",license:"licence",pretense:"pretence",practiced:"practised",
+  catalog:"catalogue",dialog:"dialogue",analog:"analogue",
+  traveled:"travelled",traveler:"traveller",traveling:"travelling",canceled:"cancelled",canceling:"cancelling",modeling:"modelling",labeled:"labelled",signaling:"signalling",fueled:"fuelled",
+  gray:"grey",mom:"mum",program:"programme",check:"cheque",tire:"tyre",aluminum:"aluminium",jewelry:"jewellery",plow:"plough",mold:"mould",draft:"draught",pajamas:"pyjamas" };
+function toUK(text){ return text.replace(/[A-Za-z]+/g,w=>{ const lw=w.toLowerCase(); const r=UK[lw]; if(!r) return w; if(w[0]===w[0].toUpperCase()) return r[0].toUpperCase()+r.slice(1); return r; }); }
+function prep(t){ return els.optUK.checked?toUK(t):t; }
+function spk(seg){ return (els.optSpeakers.checked&&seg.speaker)?speakerNames[seg.speaker]:null; }
+function pad(n){ return String(n).padStart(2,"0"); }
+function tc(t,sep){ t=Math.max(0,t); const h=Math.floor(t/3600),m=Math.floor(t%3600/60),s=Math.floor(t%60),ms=Math.floor((t-Math.floor(t))*1000); return pad(h)+":"+pad(m)+":"+pad(s)+sep+String(ms).padStart(3,"0"); }
+function buildTxt(){
+  let out="", last=null;
+  for(const s of segments){ const name=spk(s), line=prep(s.text);
+    if(name){ if(name!==last){ out+=(out?"\n\n":"")+name+": "+line; last=name; } else out+=" "+line; }
+    else { out+=(out?" ":"")+line; last=null; } }
+  return out.trim();
+}
+function buildSrt(){ return segments.map((s,i)=>{ const name=spk(s), txt=(name?name+": ":"")+prep(s.text); return (i+1)+"\n"+tc(s.start,",")+" --> "+tc(s.end,",")+"\n"+txt+"\n"; }).join("\n"); }
+function buildVtt(){ return "WEBVTT\n\n"+segments.map(s=>{ const name=spk(s); const txt=name?("<v "+name+">"+prep(s.text)):prep(s.text); return tc(s.start,".")+" --> "+tc(s.end,".")+"\n"+txt+"\n"; }).join("\n"); }
+function download(text,ext,mime){ const blob=new Blob([text],{type:mime}); const a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download=fileName+"."+ext; a.click(); URL.revokeObjectURL(a.href); }
+
+/* ---------- ui plumbing ---------- */
+function setStatus(t){ els.status.textContent=t; els.status.classList.remove("err"); }
+function setError(t){ els.status.textContent=t; els.status.classList.add("err"); }
+window.addEventListener("error",e=>{ if(busy||TF===null) setError("Engine couldn't load here: "+(e.message||"")); });
+window.addEventListener("unhandledrejection",e=>{ setError("Engine couldn't load here: "+(e.reason?.message||e.reason||"")); });
+
+els.drop.addEventListener("click",()=>!busy&&els.file.click());
+els.file.addEventListener("change",e=>loadFile(e.target.files[0]));
+["dragenter","dragover"].forEach(ev=>els.scope.addEventListener(ev,e=>{e.preventDefault();els.drop.classList.add("over");}));
+["dragleave","drop"].forEach(ev=>els.scope.addEventListener(ev,e=>{e.preventDefault();els.drop.classList.remove("over");}));
+els.scope.addEventListener("drop",e=>{ const f=e.dataTransfer?.files?.[0]; if(f) loadFile(f); });
+els.go.addEventListener("click",transcribe);
+els.model.addEventListener("change",()=>{ const heavy=els.model.value==="turbo"; const smallDev=(navigator.deviceMemory&&navigator.deviceMemory<=6)||window.matchMedia("(pointer:coarse)").matches; if(heavy&&smallDev) setStatus("Heads-up: “Best · turbo” is ~1.5 GB and needs a desktop GPU. On a phone, choose “Accurate · small”."); else if(audio&&!busy) setStatus("Ready · "+fmt(durationSec)+" of audio loaded. Press Transcribe."); });
+
+els.optTimes.addEventListener("change",syncToggles);
+els.optSpeakers.addEventListener("change",syncToggles);
+els.copy.addEventListener("click",async()=>{ try{ await navigator.clipboard.writeText(buildTxt()); els.copy.textContent="Copied"; setTimeout(()=>els.copy.textContent="Copy",1400);}catch{} });
+els.dlTxt.addEventListener("click",()=>download(buildTxt(),"txt","text/plain"));
+els.dlSrt.addEventListener("click",()=>download(buildSrt(),"srt","text/plain"));
+els.dlVtt.addEventListener("click",()=>download(buildVtt(),"vtt","text/vtt"));
+
+buildLegend();
+window.addEventListener("resize",sizeCanvas);
+sizeCanvas(); drawWave(-1);
+</script>
+</body>
+</html>
