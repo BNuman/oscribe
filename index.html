@@ -244,20 +244,13 @@ els.deviceText.textContent = "engine: " + (hasWebGPU ? "WebGPU" : "WASM (CPU)");
 const SR = 16000, CHUNK = 30;            // 30-second windows (Whisper's native size)
 let audio=null, durationSec=0, fileName="", fileURL=null, busy=false;
 let sourceBlob=null, wakeLock=null;
+let worker=null, workerHasAudio=false, runT0=0;
 let TF=null; const pipes=new Map();
 let segments=[];                          // {id,start,end,text,speaker}
 let job={done:0,total:0,complete:true};   // transcription progress for resume
 let resumeFrom=0, idCounter=0;
 const SPK = ["A","B","C","D","E","F"];
 const speakerNames = {A:"Speaker A",B:"Speaker B",C:"Speaker C",D:"Speaker D",E:"Speaker E",F:"Speaker F"};
-
-async function loadTF(){
-  if(TF) return TF;
-  setStatus("Loading transcription engine…");
-  TF = await import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1");
-  TF.env.allowLocalModels=false;
-  return TF;
-}
 
 /* ---------- persistence (IndexedDB) — survives a mobile tab discard ---------- */
 const DB_NAME="oscribe-db", STORE="kv";
@@ -282,6 +275,52 @@ async function decodeToMono16k(f){
   const src=off.createBufferSource(); src.buffer=decoded; src.connect(off.destination); src.start();
   const rendered=await off.startRendering();
   return { data:rendered.getChannelData(0), duration:decoded.duration };
+}
+
+/* fallback: ffmpeg.wasm decodes anything the browser can't (HE-AAC, ALAC, AMR, odd m4a…) — on-device */
+let ffmpeg=null;
+async function getFFmpeg(){
+  if(ffmpeg) return ffmpeg;
+  const { FFmpeg } = await import("https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/index.js");
+  const { toBlobURL } = await import("https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.1/dist/esm/index.js");
+  const ff=new FFmpeg();
+  const base="https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm";
+  await ff.load({ coreURL: await toBlobURL(base+"/ffmpeg-core.js","text/javascript"), wasmURL: await toBlobURL(base+"/ffmpeg-core.wasm","application/wasm") });
+  ffmpeg=ff; return ff;
+}
+function wavToFloat32(u8){
+  const dv=new DataView(u8.buffer,u8.byteOffset,u8.byteLength);
+  let off=12, dataOff=-1, dataLen=0, rate=16000, bits=16;
+  while(off+8<=dv.byteLength){
+    const id=String.fromCharCode(dv.getUint8(off),dv.getUint8(off+1),dv.getUint8(off+2),dv.getUint8(off+3));
+    const size=dv.getUint32(off+4,true);
+    if(id==="fmt "){ rate=dv.getUint32(off+12,true); bits=dv.getUint16(off+22,true); }
+    else if(id==="data"){ dataOff=off+8; dataLen=Math.min(size,dv.byteLength-dataOff); break; }
+    off+=8+size+(size&1);
+  }
+  if(dataOff<0) throw new Error("no PCM data");
+  if(bits===16){ const n=dataLen>>1, out=new Float32Array(n); for(let i=0;i<n;i++) out[i]=dv.getInt16(dataOff+i*2,true)/32768; return {data:out,rate}; }
+  if(bits===32){ const n=dataLen>>2, out=new Float32Array(n); for(let i=0;i<n;i++) out[i]=dv.getFloat32(dataOff+i*4,true); return {data:out,rate}; }
+  throw new Error("unsupported WAV depth");
+}
+async function decodeViaFFmpeg(f){
+  const ff=await getFFmpeg();
+  const ext=(f.name&&f.name.match(/\.[^.]+$/)?f.name.match(/\.[^.]+$/)[0]:".bin");
+  const inName="in"+ext;
+  await ff.writeFile(inName,new Uint8Array(await f.arrayBuffer()));
+  await ff.exec(["-i",inName,"-vn","-ac","1","-ar","16000","-f","wav","out.wav"]);
+  const out=await ff.readFile("out.wav");
+  try{ await ff.deleteFile(inName); await ff.deleteFile("out.wav"); }catch{}
+  const u8=(out instanceof Uint8Array)?out:new Uint8Array(out);
+  const {data}=wavToFloat32(u8);
+  return { data, duration:data.length/16000 };
+}
+async function decodeAudio(f){
+  try{ return await decodeToMono16k(f); }
+  catch(e){
+    setStatus("This format needs the built-in converter — loading it once (~9 MB)…");
+    return await decodeViaFFmpeg(f);
+  }
 }
 
 /* ---------- waveform ---------- */
@@ -310,10 +349,10 @@ async function loadFile(f){
   if(busy||!f) return;
   await clearSaved();
   fileName=(f.name.replace(/\.[^.]+$/,"")||"transcript"); sourceBlob=f;
-  job={done:0,total:0,complete:true}; resumeFrom=0; idCounter=0; updateGoButton();
+  job={done:0,total:0,complete:true}; resumeFrom=0; idCounter=0; workerHasAudio=false; updateGoButton();
   setStatus("Decoding “"+f.name+"”…"); els.go.disabled=true;
   try{
-    const {data,duration}=await decodeToMono16k(f);
+    const {data,duration}=await decodeAudio(f);
     audio=data; durationSec=duration;
     peaks=computePeaks(audio,Math.min(560,Math.max(120,Math.floor(cv.clientWidth/3))));
     if(fileURL) URL.revokeObjectURL(fileURL);
@@ -322,76 +361,116 @@ async function loadFile(f){
     drawWave(-1); persistAudio();
     setStatus("Ready · "+fmt(duration)+" of audio loaded. Press Transcribe.");
     els.go.disabled=false;
-  }catch(e){ console.error(e); setError("Couldn't read that file. Try a standard mp3, wav, m4a, ogg or flac."); audio=null; peaks=null; els.drop.classList.remove("hide"); }
+  }catch(e){ console.error(e); setError("Couldn't decode this file, even with the converter. Try exporting it as WAV or MP3."); audio=null; peaks=null; els.drop.classList.remove("hide"); }
 }
 
 /* ---------- model load ---------- */
-const dlProg={};
-function progress_callback(x){ if(x.status==="progress"&&x.total){ dlProg[x.file]={loaded:x.loaded,total:x.total}; let l=0,t=0; for(const k in dlProg){l+=dlProg[k].loaded;t+=dlProg[k].total;} const pct=t?Math.min(99,Math.round(l/t*100)):0; els.bar.classList.add("show"); els.barFill.style.width=pct+"%"; setStatus("Downloading model… "+pct+"% (cached after first run)"); } }
-async function getPipe(key){
-  if(pipes.has(key)) return pipes.get(key);
-  const {pipeline}=await loadTF(); const id=MODELS[key];
-  for(const dev of (DEVICE==="webgpu"?["webgpu","wasm"]:["wasm"])){
-    try{
-      const dtype=dev==="webgpu"?{encoder_model:"fp32",decoder_model_merged:(key==="turbo"?"q4":"fp16")}:"q8";
-      const p=await pipeline("automatic-speech-recognition",id,{device:dev,dtype,progress_callback});
-      if(dev!==DEVICE) els.deviceText.textContent="engine: WASM (CPU)";
-      pipes.set(key,p); return p;
-    }catch(e){ console.warn("load failed on "+dev,e); if(dev==="wasm") throw e; }
-  }
+
+/* ---------- transcription runs in a Web Worker (keeps the UI responsive) ---------- */
+const WORKER_SRC = [
+"let pipe=null, curModel=null, audioBuf=null, SR=16000, cancelled=false;",
+"self.onmessage = async (e)=>{",
+"  const d=e.data;",
+"  if(d.cmd==='cancel'){ cancelled=true; return; }",
+"  if(d.cmd!=='transcribe') return;",
+"  cancelled=false;",
+"  try{",
+"    if(d.buffer){ audioBuf=new Float32Array(d.buffer); SR=d.sr; }",
+"    if(!audioBuf){ self.postMessage({type:'error',message:'No audio in worker.'}); return; }",
+"    const m = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1');",
+"    m.env.allowLocalModels=false;",
+"    if(!pipe || curModel!==d.model){",
+"      self.postMessage({type:'status',text:'Loading model…'});",
+"      const want = ('gpu' in navigator) ? ['webgpu','wasm'] : ['wasm'];",
+"      let made=null, lastErr=null;",
+"      for(const device of want){",
+"        try{",
+"          const dtype = device==='webgpu' ? {encoder_model:'fp32',decoder_model_merged:(d.model.indexOf('turbo')>=0?'q4':'fp16')} : 'q8';",
+"          made = await m.pipeline('automatic-speech-recognition', d.model, { device, dtype, progress_callback:(x)=>{ if(x.status==='progress'&&x.total) self.postMessage({type:'dlfile',file:x.file,loaded:x.loaded,total:x.total}); } });",
+"          self.postMessage({type:'engine',device}); break;",
+"        }catch(err){ lastErr=err; }",
+"      }",
+"      if(!made) throw lastErr||new Error('model load failed');",
+"      pipe=made; curModel=d.model;",
+"    }",
+"    const CHUNK=d.chunk, total=Math.max(1,Math.ceil(audioBuf.length/(CHUNK*SR)));",
+"    self.postMessage({type:'total',total});",
+"    const opts={ return_timestamps:true, task:d.task }; if(d.language) opts.language=d.language;",
+"    for(let i=d.startChunk;i<total;i++){",
+"      if(cancelled){ self.postMessage({type:'cancelled'}); return; }",
+"      const start=i*CHUNK*SR, slice=audioBuf.subarray(start, Math.min(start+CHUNK*SR,audioBuf.length)), offset=i*CHUNK;",
+"      const res=await pipe(slice,opts);",
+"      const chunks=(res&&Array.isArray(res.chunks)&&res.chunks.length)?res.chunks:[{timestamp:[0,null],text:(res&&res.text)||''}];",
+"      const segs=[];",
+"      for(const c of chunks){ const txt=(c.text||'').trim(); if(!txt) continue; const t0=(c.timestamp&&c.timestamp[0]!=null)?c.timestamp[0]:0; const t1=(c.timestamp&&c.timestamp[1]!=null)?c.timestamp[1]:t0+2; segs.push({start:offset+t0,end:offset+t1,text:txt}); }",
+"      self.postMessage({type:'chunk',done:i+1,total,segs});",
+"    }",
+"    self.postMessage({type:'done',total});",
+"  }catch(err){ self.postMessage({type:'error',message:String(err&&err.message||err)}); }",
+"};"
+].join("\n");
+
+function getWorker(){
+  if(worker) return worker;
+  const url=URL.createObjectURL(new Blob([WORKER_SRC],{type:"text/javascript"}));
+  worker=new Worker(url,{type:"module"});
+  worker.onmessage=onWorkerMsg;
+  worker.onerror=(e)=>{ finishRun(); setError("Worker error: "+(e.message||"")); };
+  return worker;
 }
 
-/* ---------- transcribe (manual chunking → real progress + live streaming) ---------- */
-async function transcribe(){
-  if(busy) return;
-  if(!audio && !sourceBlob) return;
-  busy=true; els.go.disabled=true; keepAwake(true);
-  if(!audio){
-    try{ setStatus("Preparing audio…"); const d=await decodeToMono16k(sourceBlob); audio=d.data; durationSec=d.duration;
-      if(!peaks){ peaks=computePeaks(audio,Math.min(560,Math.max(120,Math.floor(cv.clientWidth/3)))); drawWave(-1);} }
-    catch(e){ setError("Couldn't decode the saved audio — reload the file."); busy=false; els.go.disabled=false; keepAwake(false); return; }
+const dlProg={};
+function onWorkerMsg(e){
+  const d=e.data;
+  if(d.type==="status"){ setStatus(d.text); }
+  else if(d.type==="engine"){ els.deviceText.textContent="engine: "+(d.device==="webgpu"?"WebGPU":"WASM (CPU)"); }
+  else if(d.type==="dlfile"){ dlProg[d.file]={loaded:d.loaded,total:d.total}; let l=0,t=0; for(const k in dlProg){l+=dlProg[k].loaded;t+=dlProg[k].total;} const pct=t?Math.min(99,Math.round(l/t*100)):0; els.bar.classList.add("show"); els.barFill.style.width=pct+"%"; setStatus("Downloading model… "+pct+"% (cached after first run)"); }
+  else if(d.type==="total"){ job.total=d.total; els.out.classList.add("show"); syncToggles(); }
+  else if(d.type==="chunk"){
+    for(const s of d.segs){ const seg={id:"s"+(idCounter++),start:s.start,end:s.end,text:s.text,speaker:null}; segments.push(seg); appendRow(seg); }
+    const frac=d.done/d.total; setSweep(frac); els.barFill.style.width=Math.round(frac*100)+"%";
+    const processed=d.done-runStartChunk, elapsed=(performance.now()-runT0)/1000, eta=processed>0?Math.max(0,Math.round(elapsed/processed*(d.total-d.done))):0;
+    setStatus("Transcribing… part "+d.done+"/"+d.total+" · ~"+(eta>=60?Math.ceil(eta/60)+"m":eta+"s")+" left");
+    els.outBody.scrollTop=els.outBody.scrollHeight;
+    job={done:d.done,total:d.total,complete:false}; persistWork();
   }
-  const total=Math.max(1,Math.ceil(audio.length/(CHUNK*SR)));
-  const resuming = resumeFrom>0 && resumeFrom<total && segments.length>0;
-  const startChunk = resuming ? resumeFrom : 0;
-  if(!resuming){ segments=[]; els.outBody.innerHTML=""; idCounter=0; }
-  els.out.classList.remove("show");
-  for(const k in dlProg) delete dlProg[k];
-  els.bar.classList.add("show"); els.barFill.style.width=Math.round(startChunk/total*100)+"%"; els.readout.textContent="TRANSCRIBING…"; setSweep(startChunk/total);
-  job={done:startChunk,total,complete:false};
-  const opts={ return_timestamps:true, task:els.tr.checked?"translate":"transcribe" };
-  if(els.lang.value!=="auto") opts.language=els.lang.value;
-  try{
-    setStatus(resuming?("Resuming from part "+(startChunk+1)+"/"+total+"…"):"Loading model…");
-    const pipe=await getPipe(els.model.value);
-    els.out.classList.add("show"); syncToggles();
-    const t0=performance.now();
-    for(let i=startChunk;i<total;i++){
-      const start=i*CHUNK*SR, slice=audio.subarray(start, Math.min(start+CHUNK*SR,audio.length));
-      const offset=i*CHUNK;
-      const res=await pipe(slice,opts);
-      const chunks=(res&&Array.isArray(res.chunks)&&res.chunks.length)?res.chunks:[{timestamp:[0,null],text:(res&&res.text)||""}];
-      for(const c of chunks){
-        const txt=(c.text||"").trim(); if(!txt) continue;
-        const seg={ id:"s"+(idCounter++), start:offset+(c.timestamp?.[0]??0), end:offset+(c.timestamp?.[1]??(c.timestamp?.[0]??0)+2), text:txt, speaker:null };
-        segments.push(seg); appendRow(seg);
-      }
-      const done=i+1, frac=done/total; setSweep(frac); els.barFill.style.width=Math.round(frac*100)+"%";
-      const processed=done-startChunk, elapsed=(performance.now()-t0)/1000, eta=processed>0?Math.max(0,Math.round(elapsed/processed*(total-done))):0;
-      setStatus("Transcribing… part "+done+"/"+total+" · ~"+(eta>=60?Math.ceil(eta/60)+"m":eta+"s")+" left");
-      els.outBody.scrollTop=els.outBody.scrollHeight;
-      job={done,total,complete:false}; persistWork();
-      await new Promise(r=>setTimeout(r,0)); // yield to keep UI responsive
-    }
-    job={done:total,total,complete:true}; resumeFrom=0; updateGoButton();
+  else if(d.type==="done"){
+    job={done:d.total,total:d.total,complete:true}; resumeFrom=0; updateGoButton();
     setSweep(1); els.readout.textContent="DONE"; els.bar.classList.remove("show");
     setStatus(segments.length? "Done · "+segments.length+" segments. Play it back and edit any line." : "No speech detected.");
-    persistWork();
-  }catch(e){
-    console.error(e); els.readout.textContent="ERROR"; els.bar.classList.remove("show"); setSweep(-1);
+    persistWork(); finishRun();
+  }
+  else if(d.type==="cancelled"){ els.readout.textContent="STOPPED"; els.bar.classList.remove("show"); setSweep(-1); finishRun(); }
+  else if(d.type==="error"){
+    els.readout.textContent="ERROR"; els.bar.classList.remove("show"); setSweep(-1);
     if(job.done>0 && job.done<job.total){ resumeFrom=job.done; updateGoButton(); persistWork(); }
-    setError(errMessage(e));
-  }finally{ busy=false; els.go.disabled=false; keepAwake(false); }
+    setError(errMessage({message:d.message})); finishRun();
+  }
+}
+function finishRun(){ busy=false; els.go.disabled=false; els.reset.disabled=false; keepAwake(false); }
+
+let runStartChunk=0;
+async function transcribe(){
+  if(busy) return;
+  if(!audio && !workerHasAudio && !sourceBlob) return;
+  busy=true; els.go.disabled=true; els.reset.disabled=true; keepAwake(true);
+  for(const k in dlProg) delete dlProg[k];
+  if(!audio && !workerHasAudio){
+    try{ setStatus("Preparing audio…"); const dd=await decodeAudio(sourceBlob); audio=dd.data; durationSec=dd.duration;
+      if(!peaks){ peaks=computePeaks(audio,Math.min(560,Math.max(120,Math.floor(cv.clientWidth/3)))); drawWave(-1);} }
+    catch(e){ setError("Couldn't decode the saved audio — reload the file."); finishRun(); return; }
+  }
+  const total=Math.max(1,Math.ceil((durationSec||0)/CHUNK));
+  const resuming = resumeFrom>0 && resumeFrom<total && segments.length>0;
+  runStartChunk = resuming ? resumeFrom : 0;
+  if(!resuming){ segments=[]; els.outBody.innerHTML=""; idCounter=0; }
+  els.bar.classList.add("show"); els.barFill.style.width=Math.round(runStartChunk/total*100)+"%"; els.readout.textContent="TRANSCRIBING…"; setSweep(runStartChunk/total);
+  job={done:runStartChunk,total,complete:false}; runT0=performance.now();
+  setStatus(resuming?("Resuming from part "+(runStartChunk+1)+"/"+total+"…"):"Starting…");
+  const msg={ cmd:"transcribe", chunk:CHUNK, model:MODELS[els.model.value], task:els.tr.checked?"translate":"transcribe", language:(els.lang.value!=="auto"?els.lang.value:null), startChunk:runStartChunk };
+  const w=getWorker();
+  if(workerHasAudio){ w.postMessage(msg); }
+  else { msg.buffer=audio.buffer; msg.sr=SR; w.postMessage(msg,[audio.buffer]); workerHasAudio=true; audio=null; } // transfer once
 }
 function errMessage(err){
   const m=String(err?.message||err||"");
@@ -468,8 +547,8 @@ function download(text,ext,mime){ const blob=new Blob([text],{type:mime}); const
 /* ---------- ui plumbing ---------- */
 function setStatus(t){ els.status.textContent=t; els.status.classList.remove("err"); }
 function setError(t){ els.status.textContent=t; els.status.classList.add("err"); }
-window.addEventListener("error",e=>{ if(busy||TF===null) setError("Engine couldn't load here: "+(e.message||"")); });
-window.addEventListener("unhandledrejection",e=>{ setError("Engine couldn't load here: "+(e.reason?.message||e.reason||"")); });
+window.addEventListener("error",e=>{ if(busy) setError("Something went wrong: "+(e.message||"")); });
+window.addEventListener("unhandledrejection",e=>{ if(busy) setError("Engine error: "+(e.reason?.message||e.reason||"")); });
 
 els.drop.addEventListener("click",()=>!busy&&els.file.click());
 els.file.addEventListener("change",e=>loadFile(e.target.files[0]));
@@ -492,6 +571,7 @@ function updateGoButton(){ els.go.textContent = (resumeFrom>0 && resumeFrom<job.
 function resetAll(){
   if(busy) return;
   clearSaved();
+  if(worker){ try{ worker.terminate(); }catch{} worker=null; } workerHasAudio=false;
   audio=null; sourceBlob=null; peaks=null; segments=[]; durationSec=0; fileName="";
   idCounter=0; resumeFrom=0; job={done:0,total:0,complete:true};
   if(fileURL){ URL.revokeObjectURL(fileURL); fileURL=null; }
